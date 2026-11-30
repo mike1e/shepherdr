@@ -465,6 +465,8 @@ def cmd_ready(args):
         gone = merged_pr or (already_merged(s, t) if wt and t.get("start") and not t.get("nothing_to_merge") else None)
         if gone is not None:
             t["merged"] = True
+            if not merged_pr and merged_unreviewed_here(s, t, wt):
+                note_unreviewed(s, t, wt, t["head"])
             if gone:
                 watch_main(s, t, (gone.get("mergeCommit") or {}).get("oid"))
                 update_main(s, t)
@@ -511,12 +513,10 @@ def review_refusal(s, t, wt):
         return None  # no commits of its own: nothing to review (nothing to merge)
     if not wt and t.get("folder_start") and unchanged_folder(s, t):
         return None  # in the folder itself, and it changed nothing (#744: a run that only reads)
-    revs = [r for r in t.get("reviews") or [] if r.get("result") in REVIEWED and (r.get("at") or 0) >= (t.get("started") or 0)]
+    if head_reviewed(s, t, wt):
+        return None
+    revs = recorded_rounds(t)
     head = t.get("head") if wt else None
-    if (any(r.get("head") == head for r in revs) if wt else bool(revs)):
-        return None
-    if wt and head and base_merges_only(s, t, wt, {r.get("head") for r in revs if r.get("head")}, head):
-        return None
     ref, ht, folder = s.ref(t), own_path(), shlex.quote(s.loc["folder"])
     what = f"your final commit {head[:7]}" if head else "this task's work"
     seen = sorted({r["head"][:7] for r in revs if r.get("head")}) if wt else []
@@ -530,6 +530,28 @@ def review_refusal(s, t, wt):
     return (f"Review is on and {what} isn't reviewed. Have it reviewed as your brief says, fix what must be fixed, record the "
             f"round with `{ht} reviewed {ref} --folder {folder} --report \"<findings, a line>\"` (on the commit you'd say "
             f"ready at), then run ready again. {rounds - rounds_used(t)} of {rounds} rounds left.")
+
+
+def recorded_rounds(t):
+    """The review rounds recorded since it started."""
+    return [r for r in t.get("reviews") or [] if r.get("result") in REVIEWED and (r.get("at") or 0) >= (t.get("started") or 0)]
+
+
+def head_reviewed(s, t, wt):
+    """A round covers its final commit: recorded on it, or all after a reviewed commit needs none (base_merges_only()).
+    In the folder itself: a round recorded since it started."""
+    revs = recorded_rounds(t)
+    head = t.get("head") if wt else None
+    if (any(r.get("head") == head for r in revs) if wt else bool(revs)):
+        return True
+    return bool(wt and head and base_merges_only(s, t, wt, {r.get("head") for r in revs if r.get("head")}, head))
+
+
+def merged_unreviewed_here(s, t, wt):
+    """MSHEP-27: closing as merged with Review on (its brief's gate) and its final commit no round covered, as when
+    its work merged with a merge commit (in its base: nothing of its own left for the gate): it says so."""
+    on, _ = review_limits(s, t)
+    return bool(on and t.get("review_gate") and wt and t.get("head") and os.path.isdir(wt) and not head_reviewed(s, t, wt))
 
 
 def unchanged_folder(s, t):
@@ -633,10 +655,19 @@ def merged_at_tip(s, t, wt):
     if there and there != tip and not git(main, "merge-base", "--is-ancestor", there, tip)[0]:
         return None  # commits on its remote branch it hasn't here
     found = next((p for p in branch_prs(t, repo) if p.get("state") == "MERGED" and p.get("headRefOid") == tip), None)
-    if not found and (t.get("pr") or {}).get("number"):
-        v = pr_view(t)
-        if v and v.get("state") == "MERGED" and v.get("headRefOid") == tip:
-            found = {**t["pr"], "mergeCommit": v.get("mergeCommit")}
+    pr = t.get("pr") or {}
+    if not found and pr.get("number"):
+        # The pull request on record (one it continued on another branch, #828): still only its own, from this
+        # repo, from its branch (or the one on record), into its base or main.
+        ok, out, _ = gh("pr", "view", str(pr["number"]), "--repo", pr.get("repo") or repo, "--json",
+                        "number,url,state,headRefOid,headRefName,baseRefName,isCrossRepository,mergeCommit")
+        try:
+            v = json.loads(out) if ok and out else None
+        except ValueError:
+            v = None
+        if isinstance(v, dict) and v.get("state") == "MERGED" and v.get("headRefOid") == tip and not v.get("isCrossRepository") \
+                and v.get("headRefName") in {br, pr.get("branch")} and v.get("baseRefName") in {t.get("base") or "main", "main"}:
+            found = {**v, "repo": pr.get("repo") or repo}
     if not found:
         return None
     return {"number": found["number"], "url": found["url"], "repo": found.get("repo") or repo,
@@ -650,18 +681,21 @@ def unreviewed_commits(s, t, wt, tip):
     """MSHEP-27: the commits up to tip that no recorded review round covered, newest first, as [{sha, subject}]:
     not in a reviewed commit or in its base. Only clean merges of its base are left out (their work is the base's);
     its own checklist commits, which need no round, are still listed: nothing unreviewed is hidden."""
-    revs = [r for r in t.get("reviews") or [] if r.get("result") in REVIEWED and (r.get("at") or 0) >= (t.get("started") or 0)]
+    revs = recorded_rounds(t)
     bases = base_refs(s, t)
-    heads = [r["head"] for r in revs if r.get("head") and git(wt, "rev-parse", "--verify", "--quiet", f"{r['head']}^{{commit}}")[0]]
-    known = [b for b in bases if git(wt, "rev-parse", "--verify", "--quiet", b)[0]]
-    ok, out, _ = git(wt, "rev-list", tip, "--not", *heads, *known)
-    found = []
-    for c in out.split() if ok else []:
-        ok, line, _ = git(wt, "rev-list", "--parents", "-n", "1", c)
-        parts = line.split() if ok else []
-        if len(parts) == 3 and clean_base_merge(wt, c, parts[1], parts[2], bases):
-            continue
-        found.append({"sha": c, "subject": git(wt, "log", "-1", "--format=%s", c)[1][:80]})
+    there = lambda c: bool(c) and git(wt, "rev-parse", "--verify", "--quiet", f"{c}^{{commit}}")[0]
+    heads = [r["head"] for r in revs if there(r.get("head"))]
+    # Its start, and its base unless the base now holds its tip (merged with a merge commit: that would hide them all).
+    known = [b for b in bases if there(b) and not git(wt, "merge-base", "--is-ancestor", tip, b)[0]]
+    stop = [c for c in [t.get("start")] if there(c)] + heads + known
+    ok, out, _ = git(wt, "rev-list", "--parents", tip, "--not", *stop)
+    rows = [x.split() for x in out.splitlines()] if ok else []
+    merges = {r[0]: r[2] for r in rows if len(r) == 3 and clean_base_merge(wt, r[0], r[1], r[2], bases)}
+    if merges:
+        # What its clean base merges brought in is the base's history, never its own.
+        ok, out, _ = git(wt, "rev-list", "--parents", tip, "--not", *stop, *merges.values())
+        rows = [x.split() for x in out.splitlines()] if ok else []
+    found = [{"sha": r[0], "subject": git(wt, "log", "-1", "--format=%s", r[0])[1][:80]} for r in rows if r and r[0] not in merges]
     return found or [{"sha": tip, "subject": git(wt, "log", "-1", "--format=%s", tip)[1][:80]}]
 
 

@@ -6695,14 +6695,15 @@ class MergedUnreviewedCloses(unittest.TestCase):
         def gh(*a, **k):
             self.gh_calls.append(a)
             if a[:2] == ("pr", "list"):
-                state = a[a.index("--state") + 1]
-                return True, json.dumps([p for p in self.prs if state == "all" or p["state"].lower() == state]), ""
+                state, head = a[a.index("--state") + 1], a[a.index("--head") + 1]
+                return True, json.dumps([p for p in self.prs if (state == "all" or p["state"].lower() == state)
+                                         and p.get("headRefName", "task/1") == head]), ""
             if a[:2] == ("pr", "view"):
                 p = next((p for p in self.prs if str(p["number"]) == a[2]), None)
                 return (True, json.dumps(p), "") if p else (False, "", "no such pull request")
             raise AssertionError(f"gh {' '.join(a[:2])} was run")  # never a merge, a create or a review
         for mod, name, value in (
-                (github, "gh", gh), (github, "github", lambda s: "o/r"), (commands, "github", lambda s: "o/r"),
+                (github, "gh", gh), (commands, "gh", gh), (github, "github", lambda s: "o/r"), (commands, "github", lambda s: "o/r"),
                 (tick, "github", lambda s: "o/r"), (github, "watch_main", lambda *a: None), (commands, "watch_main", lambda *a: None),
                 (tick, "watch_main", lambda *a: None), (commands, "review_limits", lambda s, t: (True, 1)),
                 (commands, "open_store", lambda args, write=True: self.store), (commands, "view", lambda s, t, live=None: dict(t)),
@@ -6843,6 +6844,66 @@ class MergedUnreviewedCloses(unittest.TestCase):
         self.git(other, "push", "-q", "origin", "task/1")
         self.assertIn("All 1 review rounds are used", self.ready())
         self.assertEqual(self.task["state"], "running")
+
+    def test_a_merge_commit_merge_still_lists_every_unreviewed_commit(self):
+        """Merged with a merge commit, its base holds all of its commits: they are still listed, not just its tip."""
+        wt = self.task["worktree"]
+        _, fix = self.out_of_rounds()
+        os.makedirs(os.path.join(wt, ".herdr", "done"))
+        checklist = self.commit(wt, "pre-review checklist", f".herdr/done/{self.ref}.md")
+        self.github.own_work(self.store, self.task)  # the tick saw its work before it merged
+        self.git(self.main, "merge", "-q", "--no-ff", "--no-edit", "task/1")
+        self.git(self.main, "push", "-q", "origin", "main")
+        self.git(self.main, "fetch", "-q", "origin")
+        self.merged(checklist)
+        self.assertIsNone(self.ready())
+        self.assertEqual((self.task["state"], self.task["merged"]), ("done", True))
+        self.assertEqual([c["sha"] for c in self.task["merged_unreviewed"]], [checklist, fix])
+        self.assertIn(f"Merged without review: {checklist[:7]}", self.said[-1])
+
+    def test_a_reviewed_task_merged_says_nothing_unreviewed(self):
+        """Its final commit reviewed, or only its checklist after it: closes as before, nothing listed."""
+        wt = self.task["worktree"]
+        reviewed = self.commit(wt, "the work")
+        self.task["reviews"] = [{"round": 1, "result": "report", "at": 2, "head": reviewed}]
+        os.makedirs(os.path.join(wt, ".herdr", "done"))
+        tip = self.commit(wt, "pre-review checklist", f".herdr/done/{self.ref}.md")
+        self.merged(tip)
+        self.assertIsNone(self.ready())
+        self.assertEqual(self.task["state"], "done")
+        self.assertNotIn("merged_unreviewed", self.task)
+        self.assertNotIn("without review", self.said[-1])
+
+    def test_every_unreviewed_commit_is_named(self):
+        """Never "and N more": all of them, on the card and in the message."""
+        wt = self.task["worktree"]
+        reviewed = self.commit(wt, "the work")
+        self.task["reviews"] = [{"round": 1, "result": "report", "at": 2, "head": reviewed}]
+        made = [self.commit(wt, f"fix {i}") for i in range(12)]
+        self.merged(made[-1])
+        self.assertIsNone(self.ready())
+        for c in made:
+            self.assertIn(c[:7], self.task["details"])
+            self.assertIn(c[:7], self.said[-1])
+        self.assertNotIn("more", self.task["details"])
+
+    def test_the_pull_request_on_record_must_be_its_own(self):
+        """#828: one it continued on another branch counts once GitHub says it is from this repo, from that branch,
+        into its base; a fork's, or one into another base, at the same commit never does."""
+        _, fix = self.out_of_rounds()
+        self.merged(fix)
+        self.prs[0]["headRefName"] = "feature"  # not listed for its own branch
+        self.task["pr"] = {"number": 12, "url": self.prs[0]["url"], "repo": "o/r", "branch": "feature"}
+        for change in ({"isCrossRepository": True}, {"baseRefName": "release"}, {"headRefName": "someone-else"}):
+            with self.subTest(change):
+                kept = dict(self.prs[0])
+                self.prs[0].update(change)
+                self.assertIn("All 1 review rounds are used", self.ready())
+                self.assertEqual(self.task["state"], "running")
+                self.prs[0].clear()
+                self.prs[0].update(kept)
+        self.assertIsNone(self.ready())
+        self.assertEqual((self.task["state"], self.task["pr"]["number"]), ("done", 12))
 
     def test_another_branchs_merged_pull_request_is_not_its_own(self):
         _, fix = self.out_of_rounds()
