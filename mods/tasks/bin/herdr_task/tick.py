@@ -25,7 +25,7 @@ from .queues import machine_hold, refresh_ext, running_count, set_hold, waiting_
 from .archive import archive_pass
 from .browsers import browser_pass
 from .output import progress_clock, say
-from .commands import back_to_work, begin, merge_now, MERGE_FAILED
+from .commands import back_to_work, begin, merge_now, merged_at_tip, merged_unreviewed_here, MERGE_FAILED, note_unreviewed
 from .news import news_pass, typing
 from .takeover import cant_go_on, takeover
 from .ghnews import main_pass, pr_deliver, pr_news
@@ -40,6 +40,22 @@ def at_work(s, t):
     """Its agent is mid-turn (working, or asking): a task is never marked merged under it (SHEP-23);
     a later tick looks again."""
     return bool(mid_turn_agents(live_agents(s.key(t)), detail))
+
+
+def merged_unreviewed(s, t):
+    """MSHEP-27: a Working task whose ready was refused only for review (out of rounds, review_out), its own pull
+    request since merged at the very commit it said ready at, nothing else of its own left (merged_at_tip()): that
+    pull request, else None. No round can change what merged and nobody would add one, so it closes as its ready
+    would have, its card saying which commits merged without review (note_unreviewed())."""
+    wt = t.get("worktree") if t.get("mode") == "worktree" else None
+    if t["state"] != "running" or not t.get("review_out") or t.get("kept_open") or not wt:
+        return None
+    gone = merged_at_tip(s, t, wt)
+    if gone:
+        note_unreviewed(s, t, wt, t["head"])
+        t.pop("review_out", None)
+        t["pr"] = {**(t.get("pr") or {}), **{k: gone[k] for k in ("number", "url", "repo")}}
+    return gone
 
 
 def holds_open(s, t):
@@ -131,7 +147,7 @@ def facts(s, t, report):
             if t.get("attention", "").startswith(("Checks failing", "It conflicts", "The pull request was closed", MERGE_FAILED, BEHIND, CHECKS_NEVER)):
                 t.pop("attention", None)
                 t.pop("attention_at", None)
-            if at_work(s, t) or holds_open(s, t):
+            if at_work(s, t) or (holds_open(s, t) and not merged_unreviewed(s, t)):
                 return
             if not (t.get("accepted_at") or t.get("merge_queued") or t.get("merge_requested") or t.get("auto_merge")):
                 t["merged_outside"] = True
@@ -189,14 +205,22 @@ def facts(s, t, report):
     elif merged_here(s, t) and not at_work(s, t) and not t.get("kept_open"):
         # #989: reopened after its work merged (kept_open, until its agent says ready): its fix goes on.
         t["merged"] = True
+        wt = t.get("worktree") if t.get("mode") == "worktree" else None
+        if t.get("head") and t.get("own") == t["head"] and merged_unreviewed_here(s, t, wt):
+            note_unreviewed(s, t, wt, t["head"])  # MSHEP-27: merged with a merge commit, unreviewed: said
         finish(s, t)
         report["done"].append(t["id"])
-    elif t.get("own") and not at_work(s, t) and not holds_open(s, t) and now() - t.get("gh_checked", 0) >= PR_EVERY:
+    elif t.get("own") and not at_work(s, t) and (not holds_open(s, t) or t.get("review_out")) \
+            and now() - t.get("gh_checked", 0) >= PR_EVERY:
         # SHEP-59: its pull request squash-merged without the task knowing (opened by its agent), or a
-        # Ready one whose work is already in its base: done, as ready would.
+        # Ready one whose work is already in its base: done, as ready would. MSHEP-27: one held open
+        # out of review rounds, its pull request merged at its tip: done too (merged_unreviewed()).
         t["gh_checked"] = now()
         s.dirty = True
-        gone = already_merged(s, t) if t["state"] == "ready" else squash_merged(s, t)
+        if holds_open(s, t):
+            gone = merged_unreviewed(s, t)
+        else:
+            gone = already_merged(s, t) if t["state"] == "ready" else squash_merged(s, t)
         if gone is not None:
             t["merged"] = True
             if gone:

@@ -6657,3 +6657,448 @@ class TasksBelongToTheirSpace(unittest.TestCase):
         self.as_caller("dcn", role="worker")
         self.own.hc_json = lambda *a: {"labels": self.caller_labels, "template": "claude"}
         self.guard("rm")  # a task agent is not an Assistant
+
+
+class MergedUnreviewedCloses(unittest.TestCase):
+    """MSHEP-27: a task whose own pull request merged at exactly its tip closes as done, review rounds used or not,
+    saying which commits merged without review; never when only part of its work merged or work is left. A real
+    throwaway repo with a bare remote; gh is faked and never merges."""
+
+    def setUp(self):
+        from unittest import mock
+        import shutil
+        sys.path.insert(0, BIN)
+        import herdr_task.commands as commands
+        import herdr_task.github as github
+        import herdr_task.tick as tick
+        self.commands, self.tick, self.github, self.mock = commands, tick, github, mock
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.main, wt, self.remote = (os.path.join(self.root, x) for x in ("repo", "wt", "remote.git"))
+        self.git(self.root, "init", "-q", "-b", "main", self.main)
+        for k, v in (("user.name", "T"), ("user.email", "t@example.com"), ("commit.gpgsign", "false")):
+            self.git(self.main, "config", k, v)
+        self.commit(self.main, "base", "base.txt")
+        self.git(self.root, "init", "-q", "--bare", self.remote)
+        self.git(self.main, "remote", "add", "origin", self.remote)
+        self.git(self.main, "push", "-q", "origin", "main")
+        self.git(self.main, "worktree", "add", "-q", "-b", "task/1", wt, "HEAD")
+        self.live, self.said, self.gh_calls, self.prs = [], [], [], []
+        self.store = Store([{"id": 1, "title": "Flow", "state": "running", "mode": "worktree", "worktree": wt,
+                             "branch": "task/1", "base": "main", "start": self.git(wt, "rev-parse", "HEAD"), "agents": [],
+                             "started": 1, "review_gate": True}])
+        self.store.loc["folder"] = self.main
+        self.task = self.store.data["tasks"][0]
+        self.ref = self.store.ref(self.task)
+        self.finished = []
+
+        def gh(*a, **k):
+            self.gh_calls.append(a)
+            if a[:2] == ("pr", "list"):
+                state, head = a[a.index("--state") + 1], a[a.index("--head") + 1]
+                return True, json.dumps([p for p in self.prs if (state == "all" or p["state"].lower() == state)
+                                         and p.get("headRefName", "task/1") == head]), ""
+            if a[:2] == ("pr", "view"):
+                p = next((p for p in self.prs if str(p["number"]) == a[2]), None)
+                return (True, json.dumps(p), "") if p else (False, "", "no such pull request")
+            raise AssertionError(f"gh {' '.join(a[:2])} was run")  # never a merge, a create or a review
+        for mod, name, value in (
+                (github, "gh", gh), (commands, "gh", gh), (github, "github", lambda s: "o/r"), (commands, "github", lambda s: "o/r"),
+                (tick, "github", lambda s: "o/r"), (github, "watch_main", lambda *a: None), (commands, "watch_main", lambda *a: None),
+                (tick, "watch_main", lambda *a: None), (commands, "review_limits", lambda s, t: (True, 1)),
+                (commands, "open_store", lambda args, write=True: self.store), (commands, "view", lambda s, t, live=None: dict(t)),
+                (commands, "say", lambda args, v, text: self.said.append(text)), (commands, "live_agents", lambda key: self.live),
+                (commands, "detail", lambda k: k), (tick, "live_agents", lambda key: self.live), (tick, "detail", lambda k: k),
+                (tick, "agent_running", lambda k: True), (commands, "find_proof", lambda *a: None),
+                (commands, "task_settings", lambda *a: []), (commands, "ready_turns", lambda *a: {}),
+                (commands, "finish", lambda s, t, even_if_busy=False: (self.finished.append(t["id"]), t.update(state="done"))),
+                (tick, "finish", lambda s, t, even_if_busy=False: (self.finished.append(t["id"]), t.update(state="done"))),
+                (commands, "pr_open", lambda *a: (_ for _ in ()).throw(AssertionError("a pull request opened"))),
+                (commands, "tell", lambda *a, **k: (_ for _ in ()).throw(AssertionError("asked to merge")))):
+            p = mock.patch.object(mod, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def git(self, cwd, *args):
+        return subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, check=True).stdout.strip()
+
+    def commit(self, cwd, words, file="a.txt"):
+        with open(os.path.join(cwd, file), "a") as f:
+            f.write(words + "\n")
+        self.git(cwd, "add", file)
+        self.git(cwd, "commit", "-q", "-m", words)
+        return self.git(cwd, "rev-parse", "HEAD")
+
+    def out_of_rounds(self):
+        """Reviewed once, then a fix after the last round: its final commit unreviewed, all rounds used."""
+        wt = self.task["worktree"]
+        reviewed = self.commit(wt, "the work")
+        self.task["reviews"] = [{"round": 1, "result": "report", "at": 2, "head": reviewed}]
+        return reviewed, self.commit(wt, "fix round 1's major")
+
+    def merged(self, head, number=12):
+        """The branch pushed at head and its pull request squash-merged on GitHub at head."""
+        self.git(self.main, "push", "-q", "--force", "origin", f"{head}:refs/heads/task/1")
+        self.prs.append({"number": number, "url": f"https://github.com/o/r/pull/{number}", "state": "MERGED",
+                         "isCrossRepository": False, "baseRefName": "main", "headRefOid": head, "mergeCommit": {"oid": "f00"}})
+
+    def ready(self):
+        import argparse
+        try:
+            self.commands.cmd_ready(argparse.Namespace(id=self.ref, json=True, folder=None, summary="It works.", details=None,
+                                                       proof=None, agents_md=None))
+        except self.commands.Fail as e:
+            return str(e)
+        return None
+
+    def test_ready_closes_a_task_merged_with_its_last_fix_unreviewed(self):
+        reviewed, fix = self.out_of_rounds()
+        self.assertIn("All 1 review rounds are used", self.ready())  # not merged yet: still refused
+        self.assertEqual(self.task["state"], "running")
+        self.merged(fix)
+        self.assertIsNone(self.ready())
+        self.assertEqual((self.task["state"], self.task["merged"], self.task["pr"]["number"]), ("done", True, 12))
+        self.assertEqual([c["sha"] for c in self.task["merged_unreviewed"]], [fix])
+        self.assertNotIn("review_out", self.task)
+        # said in the message and on the card, never hidden
+        self.assertIn(f"pull request #12 is merged; done. Merged without review: {fix[:7]} (fix round 1's major).", self.said[-1])
+        self.assertEqual(self.task["details"], f"- Merged without review: {fix[:7]} (fix round 1's major)")
+        from herdr_task.news import news_line
+        self.assertIn(f"merged without review: {fix[:7]}", news_line(self.store, self.task, {}, "done"))
+        # GitHub was only read: nothing merged, opened or deleted there
+        self.assertEqual({a[:2] for a in self.gh_calls}, {("pr", "list")})
+        self.assertEqual(self.git(self.remote, "rev-parse", "task/1"), fix)
+
+    def test_ready_with_no_round_at_all_lists_every_commit(self):
+        wt = self.task["worktree"]
+        one, two = self.commit(wt, "one"), self.commit(wt, "two")
+        self.task["reviews"] = []
+        self.assertIn("isn't reviewed", self.ready())  # rounds left: refused, as before
+        self.merged(two)
+        self.assertIsNone(self.ready())
+        self.assertEqual([c["sha"] for c in self.task["merged_unreviewed"]], [two, one])
+
+    def test_its_checklist_and_base_merges_after_the_fix(self):
+        """Its checklist commit after the unreviewed fix is listed too (nothing unreviewed hidden); a clean merge of
+        its base is the base's work, never listed."""
+        wt = self.task["worktree"]
+        _, fix = self.out_of_rounds()
+        self.commit(self.main, "another task", "b.txt")
+        self.git(wt, "merge", "-q", "--no-edit", "main")
+        merge = self.git(wt, "rev-parse", "HEAD")
+        os.makedirs(os.path.join(wt, ".herdr", "done"))
+        checklist = self.commit(wt, "pre-review checklist", f".herdr/done/{self.ref}.md")
+        self.merged(checklist)
+        self.assertIsNone(self.ready())
+        listed = [c["sha"] for c in self.task["merged_unreviewed"]]
+        self.assertEqual(listed, [checklist, fix])
+        self.assertNotIn(merge, listed)
+
+    def test_only_part_of_its_commits_merged_is_refused(self):
+        reviewed, fix = self.out_of_rounds()
+        self.merged(reviewed)  # the pull request merged before the fix
+        self.git(self.main, "push", "-q", "--force", "origin", f"{fix}:refs/heads/task/1")
+        self.assertIn("All 1 review rounds are used", self.ready())
+        self.assertEqual(self.task["state"], "running")
+        self.assertNotIn("merged_unreviewed", self.task)
+
+    def test_a_commit_after_the_merge_is_refused(self):
+        _, fix = self.out_of_rounds()
+        self.merged(fix)
+        self.commit(self.task["worktree"], "more after the merge")
+        self.assertIn("All 1 review rounds are used", self.ready())
+        self.assertEqual(self.task["state"], "running")
+
+    def test_an_open_or_closed_pull_request_is_refused(self):
+        _, fix = self.out_of_rounds()
+        self.merged(fix)
+        for state in ("OPEN", "CLOSED"):
+            self.prs[0]["state"] = state
+            self.assertIn("All 1 review rounds are used", self.ready())
+            self.assertEqual(self.task["state"], "running")
+
+    def test_uncommitted_or_untracked_work_is_refused(self):
+        wt = self.task["worktree"]
+        _, fix = self.out_of_rounds()
+        self.merged(fix)
+        with open(os.path.join(wt, "a.txt"), "a") as f:
+            f.write("half done\n")
+        self.assertIn("uncommitted changes", self.ready())
+        self.git(wt, "checkout", "--", "a.txt")
+        with open(os.path.join(wt, "new.txt"), "w") as f:
+            f.write("not added yet\n")
+        self.assertIn("All 1 review rounds are used", self.ready())
+        self.assertEqual(self.task["state"], "running")
+        os.remove(os.path.join(wt, "new.txt"))
+        self.assertIsNone(self.ready())
+        self.assertEqual(self.task["state"], "done")
+
+    def test_commits_on_its_remote_branch_it_lacks_are_refused(self):
+        _, fix = self.out_of_rounds()
+        self.merged(fix)
+        other = os.path.join(self.root, "other")
+        self.git(self.root, "clone", "-q", "-b", "task/1", self.remote, other)
+        for k, v in (("user.name", "T"), ("user.email", "t@example.com"), ("commit.gpgsign", "false")):
+            self.git(other, "config", k, v)
+        self.commit(other, "pushed from elsewhere")
+        self.git(other, "push", "-q", "origin", "task/1")
+        self.assertIn("All 1 review rounds are used", self.ready())
+        self.assertEqual(self.task["state"], "running")
+
+    def test_a_merge_commit_merge_still_lists_every_unreviewed_commit(self):
+        """Merged with a merge commit, its base holds all of its commits: they are still listed, not just its tip."""
+        wt = self.task["worktree"]
+        _, fix = self.out_of_rounds()
+        os.makedirs(os.path.join(wt, ".herdr", "done"))
+        checklist = self.commit(wt, "pre-review checklist", f".herdr/done/{self.ref}.md")
+        self.github.own_work(self.store, self.task)  # the tick saw its work before it merged
+        self.git(self.main, "merge", "-q", "--no-ff", "--no-edit", "task/1")
+        self.git(self.main, "push", "-q", "origin", "main")
+        self.git(self.main, "fetch", "-q", "origin")
+        self.merged(checklist)
+        self.assertIsNone(self.ready())
+        self.assertEqual((self.task["state"], self.task["merged"]), ("done", True))
+        self.assertEqual([c["sha"] for c in self.task["merged_unreviewed"]], [checklist, fix])
+        self.assertIn(f"Merged without review: {checklist[:7]}", self.said[-1])
+
+    def test_a_reviewed_task_merged_says_nothing_unreviewed(self):
+        """Its final commit reviewed, or only its checklist after it: closes as before, nothing listed."""
+        wt = self.task["worktree"]
+        reviewed = self.commit(wt, "the work")
+        self.task["reviews"] = [{"round": 1, "result": "report", "at": 2, "head": reviewed}]
+        os.makedirs(os.path.join(wt, ".herdr", "done"))
+        tip = self.commit(wt, "pre-review checklist", f".herdr/done/{self.ref}.md")
+        self.merged(tip)
+        self.assertIsNone(self.ready())
+        self.assertEqual(self.task["state"], "done")
+        self.assertNotIn("merged_unreviewed", self.task)
+        self.assertNotIn("without review", self.said[-1])
+
+    def test_every_unreviewed_commit_is_named(self):
+        """Never "and N more": all of them, on the card and in the message."""
+        wt = self.task["worktree"]
+        reviewed = self.commit(wt, "the work")
+        self.task["reviews"] = [{"round": 1, "result": "report", "at": 2, "head": reviewed}]
+        made = [self.commit(wt, f"fix {i}") for i in range(12)]
+        self.merged(made[-1])
+        self.assertIsNone(self.ready())
+        for c in made:
+            self.assertIn(c[:7], self.task["details"])
+            self.assertIn(c[:7], self.said[-1])
+        self.assertNotIn("more", self.task["details"])
+
+    def test_the_pull_request_on_record_must_be_its_own(self):
+        """#828: one it continued on another branch counts once GitHub says it is from this repo, from that branch,
+        into its base; a fork's, or one into another base, at the same commit never does."""
+        _, fix = self.out_of_rounds()
+        self.merged(fix)
+        self.prs[0]["headRefName"] = "feature"  # not listed for its own branch
+        self.task["pr"] = {"number": 12, "url": self.prs[0]["url"], "repo": "o/r", "branch": "feature"}
+        for change in ({"isCrossRepository": True}, {"baseRefName": "release"}, {"headRefName": "someone-else"}):
+            with self.subTest(change):
+                kept = dict(self.prs[0])
+                self.prs[0].update(change)
+                self.assertIn("All 1 review rounds are used", self.ready())
+                self.assertEqual(self.task["state"], "running")
+                self.prs[0].clear()
+                self.prs[0].update(kept)
+        self.task["pr"]["repo"] = "other/r"  # on record for another repo: never this task's
+        self.assertIn("All 1 review rounds are used", self.ready())
+        self.task["pr"]["repo"] = "o/r"
+        self.assertIsNone(self.ready())
+        self.assertEqual((self.task["state"], self.task["pr"]["number"]), ("done", 12))
+
+    def test_the_tick_names_them_after_a_merge_commit_merge_here(self):
+        """Merged here with a merge commit, no pull request on record: the tick closes it (as before) and says
+        which commits merged without review."""
+        _, fix = self.out_of_rounds()
+        self.assertIn("All 1 review rounds are used", self.ready())  # records its head
+        self.github.own_work(self.store, self.task)
+        self.git(self.main, "merge", "-q", "--no-ff", "--no-edit", "task/1")
+        self.live = []
+        self.assertEqual(self.tick_once(), "done")
+        self.assertEqual([c["sha"] for c in self.task["merged_unreviewed"]], [fix])
+        self.assertIn(f"Merged without review: {fix[:7]}", self.task["details"])
+
+    def test_another_branchs_merged_pull_request_is_not_its_own(self):
+        _, fix = self.out_of_rounds()
+        self.merged(fix)
+        self.prs[0]["isCrossRepository"] = True  # a fork's pull request at the same commit
+        self.assertIn("All 1 review rounds are used", self.ready())
+        self.prs[0].update(isCrossRepository=False, baseRefName="release")  # into another base
+        self.assertIn("All 1 review rounds are used", self.ready())
+        self.assertEqual(self.task["state"], "running")
+
+    def test_the_real_finish_removes_only_what_a_merge_always_did(self):
+        """Its worktree and local branch go, as for any merged task; its branch on GitHub stays, nothing merges."""
+        import herdr_task.github as github
+        _, fix = self.out_of_rounds()
+        self.merged(fix)
+        with self.mock.patch.object(self.commands, "finish", github.finish), \
+                self.mock.patch.object(github, "live_agents", lambda key: []), \
+                self.mock.patch.object(github, "live_helpers", lambda key: []):
+            self.assertIsNone(self.ready())
+        self.assertEqual(self.task["state"], "done")
+        self.assertFalse(os.path.isdir(self.task["worktree"]))
+        self.assertEqual(self.git(self.main, "branch", "--list", "task/1"), "")
+        self.assertEqual(self.git(self.remote, "rev-parse", "task/1"), fix)  # never deleted on GitHub
+        self.assertEqual(self.git(self.main, "rev-parse", "main"), self.git(self.remote, "rev-parse", "main"))
+        self.assertEqual({a[:2] for a in self.gh_calls}, {("pr", "list")})
+
+    # The tick: a Working task held open out of rounds (its agent idle, still there) closes once its pull request
+    # merged at the commit its refused ready recorded; one not out of rounds, or mid-turn, stays as before.
+    def stuck(self):
+        _, fix = self.out_of_rounds()
+        self.assertIn("All 1 review rounds are used", self.ready())
+        self.assertTrue(self.task.get("review_out"))
+        self.live = [{"address": "t1", "status": {"state": "idle"}}]
+        self.merged(fix)
+        return fix
+
+    def tick_once(self):
+        self.task.pop("gh_checked", None)
+        (self.task.get("pr") or {}).pop("checked", None)
+        self.tick.facts(self.store, self.task, {"attention": [], "done": []})
+        return self.task["state"]
+
+    def test_the_tick_closes_a_task_stuck_out_of_rounds(self):
+        fix = self.stuck()
+        self.assertEqual(self.tick_once(), "done")
+        self.assertEqual((self.task["merged"], self.task["pr"]["number"]), (True, 12))
+        self.assertEqual([c["sha"] for c in self.task["merged_unreviewed"]], [fix])
+        self.assertIn(f"Merged without review: {fix[:7]}", self.task["details"])
+        self.assertNotIn("review_out", self.task)
+
+    def test_the_tick_closes_it_with_its_pull_request_on_record(self):
+        self.stuck()
+        self.task["pr"] = {"number": 12, "url": "https://github.com/o/r/pull/12", "repo": "o/r"}
+        with self.mock.patch.object(self.tick, "pr_view", lambda t: self.prs[0]):
+            self.assertEqual(self.tick_once(), "done")
+        self.assertTrue(self.task["merged_unreviewed"])
+
+    def test_the_tick_leaves_others_held_open(self):
+        fix = self.stuck()
+        self.live = [{"address": "t1", "status": {"state": "working"}}]
+        self.assertEqual(self.tick_once(), "running")  # mid-turn
+        self.live = [{"address": "t1", "status": {"state": "idle"}}]
+        self.task.pop("review_out")
+        self.assertEqual(self.tick_once(), "running")  # not out of rounds: its brief may go on (#802)
+        self.task["review_out"] = 1
+        self.commit(self.task["worktree"], "a commit since its refused ready")
+        self.assertEqual(self.tick_once(), "running")
+        self.git(self.task["worktree"], "reset", "-q", "--hard", fix)
+        self.task["kept_open"] = True
+        self.assertEqual(self.tick_once(), "running")  # reopened after the merge (#989)
+        self.task.pop("kept_open")
+        self.assertEqual(self.tick_once(), "done")
+
+
+class ChecklistNeedsNoRound(unittest.TestCase):
+    """MSHEP-27: after a reviewed commit, commits changing only the task's own checklist (.herdr/done/<ID>.md), alone
+    or with clean merges of its base, need no new round; anything else at or around that path still does."""
+
+    setUp = TaskFlow.setUp
+    patch, git, commit = TaskFlow.patch, TaskFlow.git, TaskFlow.commit
+
+    def write(self, path, words, mode="a"):
+        full = os.path.join(self.task["worktree"], path)
+        os.makedirs(os.path.dirname(full) or ".", exist_ok=True)
+        with open(full, mode) as f:
+            f.write(words + "\n")
+        self.git(self.task["worktree"], "add", "-A")
+
+    def commit_all(self, words):
+        self.git(self.task["worktree"], "commit", "-q", "-m", words)
+        return self.git(self.task["worktree"], "rev-parse", "HEAD")
+
+    def reviewed(self):
+        self.patch(self.commands, "review_limits", lambda s, t: (True, 1))
+        self.task["review_gate"] = True
+        self.write("a.txt", "the work")
+        head = self.commit_all("the work")
+        self.task["reviews"] = [{"round": 1, "result": "report", "at": 2, "head": head}]
+        self.checklist = f".herdr/done/{self.store.ref(self.task)}.md"
+        return head
+
+    def refusal(self):
+        wt = self.task["worktree"]
+        self.task["head"] = self.git(wt, "rev-parse", "HEAD")
+        return self.commands.review_refusal(self.store, self.task, wt)
+
+    def test_its_own_checklist_alone_needs_no_round(self):
+        self.reviewed()
+        self.write(self.checklist, "- [x] tests run")
+        self.commit_all("pre-review checklist")
+        self.assertIsNone(self.refusal())
+        self.write(self.checklist, "- [x] screenshots")
+        self.commit_all("checklist, again")
+        self.assertIsNone(self.refusal())  # twice over
+        os.remove(os.path.join(self.task["worktree"], self.checklist))
+        self.git(self.task["worktree"], "add", "-A")
+        self.commit_all("checklist removed")
+        self.assertIsNone(self.refusal())
+
+    def test_its_checklist_with_clean_base_merges_needs_no_round(self):
+        self.reviewed()
+        self.write(self.checklist, "- [x] tests run")
+        self.commit_all("pre-review checklist")
+        with open(os.path.join(self.main, "b.txt"), "w") as f:
+            f.write("another task\n")
+        self.git(self.main, "add", "b.txt")
+        self.git(self.main, "commit", "-q", "-m", "another task")
+        self.git(self.task["worktree"], "merge", "-q", "--no-edit", "main")
+        self.write(self.checklist, "- [x] merged main")
+        self.commit_all("checklist after the merge")
+        self.assertIsNone(self.refusal())
+        self.write("a.txt", "a fix of its own")
+        self.commit_all("a fix")
+        self.assertIn("isn't reviewed", self.refusal())
+
+    def test_anything_else_needs_a_round(self):
+        def case(make):
+            self.git(self.task["worktree"], "reset", "-q", "--hard", head)
+            make()
+            self.commit_all("after the round")
+            return self.refusal()
+        head = self.reviewed()
+        other = ".herdr/done/OTHER-9.md"
+        done_dir = lambda: os.makedirs(os.path.join(self.task["worktree"], ".herdr", "done"), exist_ok=True)
+        cases = {
+            "with another file": lambda: (self.write(self.checklist, "- [x] done"), self.write("a.txt", "slipped in")),
+            "another task's checklist": lambda: self.write(other, "- [x] done"),
+            "its checklist in another case": lambda: self.write(self.checklist.lower(), "- [x] done"),
+            "renamed into it": lambda: (done_dir(), self.git(self.task["worktree"], "mv", "a.txt", self.checklist)),
+            "a symlink there": lambda: (done_dir(), os.symlink("../../a.txt", os.path.join(self.task["worktree"], self.checklist)),
+                                        self.git(self.task["worktree"], "add", "-A")),
+        }
+        for why, make in cases.items():
+            with self.subTest(why):
+                self.assertIn("isn't reviewed", case(make))
+        # renamed out of it: its checklist first (no round needed), then moved elsewhere
+        self.git(self.task["worktree"], "reset", "-q", "--hard", head)
+        self.write(self.checklist, "- [x] done")
+        self.commit_all("pre-review checklist")
+        self.assertIsNone(self.refusal())
+        self.git(self.task["worktree"], "mv", self.checklist, "notes.md")
+        self.commit_all("moved out")
+        self.assertIn("isn't reviewed", self.refusal())
+        # a symlink replaced by a plain file at its path: the symlink commit already needs a round
+        self.git(self.task["worktree"], "reset", "-q", "--hard", head)
+        cases["a symlink there"]()
+        self.commit_all("symlink")
+        os.remove(os.path.join(self.task["worktree"], self.checklist))
+        self.write(self.checklist, "- [x] done", "w")
+        self.commit_all("plain again")
+        self.assertIn("isn't reviewed", self.refusal())
+
+    def test_a_merge_bringing_in_its_checklist_needs_a_round(self):
+        """Only its own commits on its checklist pass: one merged in from a branch that isn't its base doesn't."""
+        head = self.reviewed()
+        wt = self.task["worktree"]
+        self.git(wt, "checkout", "-q", "-b", "side", self.task["start"])
+        self.write(self.checklist, "- [x] from the side")
+        self.commit_all("side")
+        self.git(wt, "checkout", "-q", "task/1")
+        self.git(wt, "merge", "-q", "--no-edit", "side")
+        self.assertNotEqual(self.git(wt, "rev-parse", "HEAD"), head)
+        self.assertIn("isn't reviewed", self.refusal())
