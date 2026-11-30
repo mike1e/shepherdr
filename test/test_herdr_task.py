@@ -6777,6 +6777,22 @@ class MergedUnreviewedCloses(unittest.TestCase):
         self.assertIsNone(self.ready())
         self.assertEqual([c["sha"] for c in self.task["merged_unreviewed"]], [two, one])
 
+    def test_its_checklist_and_base_merges_after_the_fix(self):
+        """Its checklist commit after the unreviewed fix is listed too (nothing unreviewed hidden); a clean merge of
+        its base is the base's work, never listed."""
+        wt = self.task["worktree"]
+        _, fix = self.out_of_rounds()
+        self.commit(self.main, "another task", "b.txt")
+        self.git(wt, "merge", "-q", "--no-edit", "main")
+        merge = self.git(wt, "rev-parse", "HEAD")
+        os.makedirs(os.path.join(wt, ".herdr", "done"))
+        checklist = self.commit(wt, "pre-review checklist", f".herdr/done/{self.ref}.md")
+        self.merged(checklist)
+        self.assertIsNone(self.ready())
+        listed = [c["sha"] for c in self.task["merged_unreviewed"]]
+        self.assertEqual(listed, [checklist, fix])
+        self.assertNotIn(merge, listed)
+
     def test_only_part_of_its_commits_merged_is_refused(self):
         reviewed, fix = self.out_of_rounds()
         self.merged(reviewed)  # the pull request merged before the fix

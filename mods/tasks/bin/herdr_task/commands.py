@@ -648,7 +648,8 @@ UNREVIEWED_LINE = "- Merged without review: "
 
 def unreviewed_commits(s, t, wt, tip):
     """MSHEP-27: the commits up to tip that no recorded review round covered, newest first, as [{sha, subject}]:
-    not in a reviewed commit or in its base, and (after a reviewed commit) not one needs_no_round() lets through."""
+    not in a reviewed commit or in its base. Only clean merges of its base are left out (their work is the base's);
+    its own checklist commits, which need no round, are still listed: nothing unreviewed is hidden."""
     revs = [r for r in t.get("reviews") or [] if r.get("result") in REVIEWED and (r.get("at") or 0) >= (t.get("started") or 0)]
     bases = base_refs(s, t)
     heads = [r["head"] for r in revs if r.get("head") and git(wt, "rev-parse", "--verify", "--quiet", f"{r['head']}^{{commit}}")[0]]
@@ -656,7 +657,9 @@ def unreviewed_commits(s, t, wt, tip):
     ok, out, _ = git(wt, "rev-list", tip, "--not", *heads, *known)
     found = []
     for c in out.split() if ok else []:
-        if heads and needs_no_round(s, t, wt, c, bases)[0]:
+        ok, line, _ = git(wt, "rev-list", "--parents", "-n", "1", c)
+        parts = line.split() if ok else []
+        if len(parts) == 3 and clean_base_merge(wt, c, parts[1], parts[2], bases):
             continue
         found.append({"sha": c, "subject": git(wt, "log", "-1", "--format=%s", c)[1][:80]})
     return found or [{"sha": tip, "subject": git(wt, "log", "-1", "--format=%s", tip)[1][:80]}]
