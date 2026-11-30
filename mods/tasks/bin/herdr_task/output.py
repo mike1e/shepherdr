@@ -10,6 +10,13 @@ from .agents import (
 from .queues import waiting_ext, waiting_for
 
 
+def unreviewed_list(t, most=8):
+    """MSHEP-27: the commits a task merged without review (merged_unreviewed), in a line: "abc1234 (Fix it), def5678 (…) and 2 more", or ""."""
+    m = t.get("merged_unreviewed") or []
+    shown = ", ".join(f"{c['sha'][:7]} ({c['subject']})" if c.get("subject") else c["sha"][:7] for c in m[:most])
+    return shown + (f" and {len(m) - most} more" if len(m) > most else "")
+
+
 # ---- output ---------------------------------------------------------------------------------
 
 def view(s, task, live=None):
