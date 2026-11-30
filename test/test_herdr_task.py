@@ -6902,8 +6902,23 @@ class MergedUnreviewedCloses(unittest.TestCase):
                 self.assertEqual(self.task["state"], "running")
                 self.prs[0].clear()
                 self.prs[0].update(kept)
+        self.task["pr"]["repo"] = "other/r"  # on record for another repo: never this task's
+        self.assertIn("All 1 review rounds are used", self.ready())
+        self.task["pr"]["repo"] = "o/r"
         self.assertIsNone(self.ready())
         self.assertEqual((self.task["state"], self.task["pr"]["number"]), ("done", 12))
+
+    def test_the_tick_names_them_after_a_merge_commit_merge_here(self):
+        """Merged here with a merge commit, no pull request on record: the tick closes it (as before) and says
+        which commits merged without review."""
+        _, fix = self.out_of_rounds()
+        self.assertIn("All 1 review rounds are used", self.ready())  # records its head
+        self.github.own_work(self.store, self.task)
+        self.git(self.main, "merge", "-q", "--no-ff", "--no-edit", "task/1")
+        self.live = []
+        self.assertEqual(self.tick_once(), "done")
+        self.assertEqual([c["sha"] for c in self.task["merged_unreviewed"]], [fix])
+        self.assertIn(f"Merged without review: {fix[:7]}", self.task["details"])
 
     def test_another_branchs_merged_pull_request_is_not_its_own(self):
         _, fix = self.out_of_rounds()

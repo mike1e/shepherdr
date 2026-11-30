@@ -656,10 +656,10 @@ def merged_at_tip(s, t, wt):
         return None  # commits on its remote branch it hasn't here
     found = next((p for p in branch_prs(t, repo) if p.get("state") == "MERGED" and p.get("headRefOid") == tip), None)
     pr = t.get("pr") or {}
-    if not found and pr.get("number"):
+    if not found and pr.get("number") and pr.get("repo") in (None, repo):
         # The pull request on record (one it continued on another branch, #828): still only its own, from this
         # repo, from its branch (or the one on record), into its base or main.
-        ok, out, _ = gh("pr", "view", str(pr["number"]), "--repo", pr.get("repo") or repo, "--json",
+        ok, out, _ = gh("pr", "view", str(pr["number"]), "--repo", repo, "--json",
                         "number,url,state,headRefOid,headRefName,baseRefName,isCrossRepository,mergeCommit")
         try:
             v = json.loads(out) if ok and out else None
@@ -667,7 +667,7 @@ def merged_at_tip(s, t, wt):
             v = None
         if isinstance(v, dict) and v.get("state") == "MERGED" and v.get("headRefOid") == tip and not v.get("isCrossRepository") \
                 and v.get("headRefName") in {br, pr.get("branch")} and v.get("baseRefName") in {t.get("base") or "main", "main"}:
-            found = {**v, "repo": pr.get("repo") or repo}
+            found = {**v, "repo": repo}
     if not found:
         return None
     return {"number": found["number"], "url": found["url"], "repo": found.get("repo") or repo,

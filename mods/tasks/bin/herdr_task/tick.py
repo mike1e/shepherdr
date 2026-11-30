@@ -25,7 +25,7 @@ from .queues import machine_hold, refresh_ext, running_count, set_hold, waiting_
 from .archive import archive_pass
 from .browsers import browser_pass
 from .output import progress_clock, say
-from .commands import back_to_work, begin, merge_now, merged_at_tip, MERGE_FAILED, note_unreviewed
+from .commands import back_to_work, begin, merge_now, merged_at_tip, merged_unreviewed_here, MERGE_FAILED, note_unreviewed
 from .news import news_pass, typing
 from .takeover import cant_go_on, takeover
 from .ghnews import main_pass, pr_deliver, pr_news
@@ -205,6 +205,9 @@ def facts(s, t, report):
     elif merged_here(s, t) and not at_work(s, t) and not t.get("kept_open"):
         # #989: reopened after its work merged (kept_open, until its agent says ready): its fix goes on.
         t["merged"] = True
+        wt = t.get("worktree") if t.get("mode") == "worktree" else None
+        if t.get("head") and t.get("own") == t["head"] and merged_unreviewed_here(s, t, wt):
+            note_unreviewed(s, t, wt, t["head"])  # MSHEP-27: merged with a merge commit, unreviewed: said
         finish(s, t)
         report["done"].append(t["id"])
     elif t.get("own") and not at_work(s, t) and (not holds_open(s, t) or t.get("review_out")) \
